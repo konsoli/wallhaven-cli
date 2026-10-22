@@ -1,8 +1,8 @@
 # wallhaven-cli
 
 Download a wallpaper from [wallhaven.cc](https://wallhaven.cc), and with
-`--try-set` apply it as your desktop wallpaper. macOS and Linux, one binary,
-no runtime dependencies.
+`--try-set` apply it as your desktop wallpaper. macOS and Linux, one small C
+binary.
 
 ```
 $ wallhaven-cli --toplist --dir ~/Pictures/walls --try-set
@@ -19,93 +19,87 @@ macOS wallpaper store
 
 ## Build
 
-Go 1.23 or newer is the only requirement. There is one dependency,
-[howett.net/plist](https://howett.net/plist), and `go build` fetches it.
-No CGO, no code generation, no build tooling.
+C11, a `make`, and libcurl. macOS ships libcurl and CoreFoundation, so the
+Command Line Tools are all it takes there. On Linux, install the libcurl
+headers first:
+
+```
+sudo apt install build-essential pkg-config libcurl4-openssl-dev   # Debian, Ubuntu
+sudo dnf install gcc make pkgconf-pkg-config libcurl-devel          # Fedora
+```
+
+The JSON parser, [cJSON](https://github.com/DaveGamble/cJSON) 1.7.18, is
+vendored in `third_party/cjson`, so there is nothing else to fetch.
 
 ```
 git clone https://github.com/konsoli/wallhaven-cli
 cd wallhaven-cli
-go build
+make
 ./wallhaven-cli --toplist
 ```
 
-To put it on your `PATH`, either `go install .`, which lands the binary in
-`$(go env GOPATH)/bin` (`~/go/bin` unless you moved it), or copy the one you
-just built:
+To put it on your `PATH`:
 
 ```
-sudo cp wallhaven-cli /usr/local/bin/
+sudo make install                  # /usr/local/bin
+make install PREFIX=~/.local       # ~/.local/bin
 ```
 
 ### Version stamping
 
-`--version` reports `dev` after a plain `go build`. The version, commit and
-date are linker-stamped at release time; to do the same by hand:
+`make` stamps `--version` with `git describe --tags --always`, the short
+commit hash and the commit date. With no tag in the repository yet,
+`git describe` falls back to the commit hash. Outside a git checkout it
+reports `dev`. Any of the three can be set by hand:
 
 ```
-go build -ldflags "-s -w \
-  -X main.version=$(git describe --tags --always) \
-  -X main.commit=$(git rev-parse --short HEAD) \
-  -X main.date=$(git log -1 --format=%cI)"
+make VERSION=1.0.0
 ```
 
-With no tag in the repository yet, `git describe` falls back to the commit
-hash.
+### Platforms
 
-### Cross-compiling
-
-Pure Go, so a build for another platform is just the two variables:
-
-```
-GOOS=linux  GOARCH=amd64 go build -o wallhaven-cli-linux-amd64
-GOOS=darwin GOARCH=arm64 go build -o wallhaven-cli-darwin-arm64
-```
-
-Releases cover darwin and linux on amd64 and arm64 with `CGO_ENABLED=0`. The
-wallpaper backends are per platform and compiled by build tag, so a change to
-one of them is worth cross-building before committing.
+The wallpaper backend is chosen by `uname -s` at build time: CoreFoundation
+on macOS, the desktop setters on Linux. The Linux desktop detection is
+compiled on every platform, so its tests run on a Mac too. A change to
+either backend is still worth pushing through CI, which builds and tests on
+both.
 
 ### Checks
 
-The three commands CI runs, in order:
+What CI runs:
 
 ```
-gofmt -l .
-go vet ./...
-go test ./...
+make CFLAGS="-O2 -g -Werror" all check
 ```
 
-`gofmt -l .` must print nothing. The tests need no network, no API key and no
-desktop session: the HTTP paths run against `httptest` servers and the
-wallpaper backends are exercised through a fake environment.
+plus the same tests under AddressSanitizer and UndefinedBehaviorSanitizer on
+Linux:
+
+```
+make clean
+make CFLAGS="-O1 -g -fsanitize=address,undefined" LDFLAGS="-fsanitize=address,undefined" check
+```
+
+The tests need no network, no API key and no desktop session: the HTTP paths
+run against a throwaway server on `127.0.0.1` and the Linux backends are
+exercised through a fake environment.
 
 ### Releases
 
-Pushing a `v*` tag runs [.goreleaser.yaml](.goreleaser.yaml) through the
-release workflow: tarballs for the four platforms, `checksums.txt`, and a
-Homebrew cask in `konsoli/homebrew-tap`. To rehearse it locally without
-tagging or publishing anything:
+Pushing a `v*` tag runs the release workflow: it builds and tests on each
+platform, then publishes tarballs and `checksums.txt` to a GitHub release.
 
-```
-goreleaser release --snapshot --clean
-```
+| Tarball | Runs on |
+| --- | --- |
+| `darwin_universal` | macOS on Apple silicon and Intel |
+| `linux_amd64`, `linux_arm64` | glibc 2.39 or newer, with `libcurl4` installed |
 
-The result lands in `dist/`, which is git-ignored.
+The Linux binaries link libcurl dynamically; every mainstream distribution
+already has it.
 
 ## Install
 
 Homebrew: (NOT YET SUPPORTED)
-
-```
-brew install konsoli/tap/wallhaven-cli
-```
-
-From source:
-
-```
-go install github.com/konsoli/wallhaven-cli@latest (NOT YET SUPPORTED)
-```
 
 Or download a binary from the [releases page](https://github.com/konsoli/wallhaven-cli/releases). (NOT YET SUPPORTED)
 
@@ -303,6 +297,7 @@ wallhaven.cc. All images remain the property of their original owners.
 
 ## License
 
-GPL-2.0-only. See [COPYING](COPYING). Every source file carries an
-`SPDX-License-Identifier` tag; full license texts are in
-[LICENSES/](LICENSES/).
+GPL-2.0-only. See [COPYING](COPYING). Every source file of this project
+carries an `SPDX-License-Identifier` tag; full license texts are in
+[LICENSES/](LICENSES/). The vendored cJSON in `third_party/cjson` is MIT
+licensed, see [LICENSES/preferred/MIT-cJSON.txt](LICENSES/preferred/MIT-cJSON.txt).

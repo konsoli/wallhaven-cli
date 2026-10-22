@@ -11,20 +11,47 @@ permissions:
   contents: write
 
 jobs:
-  goreleaser:
-    runs-on: ubuntu-latest
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux_amd64
+          - os: ubuntu-24.04-arm
+            target: linux_arm64
+          # One universal binary covers Apple silicon and Intel: the SDK's
+          # libcurl and CoreFoundation carry both slices.
+          - os: macos-latest
+            target: darwin_universal
+            arch: -arch arm64 -arch x86_64
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: actions/setup-go@v5
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
+      - name: build and test
+        run: |
+          make VERSION="${GITHUB_REF_NAME#v}" \
+               CFLAGS="-O2 ${{ matrix.arch }}" LDFLAGS="${{ matrix.arch }}" all check
+      - name: package
+        run: |
+          name="wallhaven-cli_${GITHUB_REF_NAME#v}_${{ matrix.target }}"
+          tar czf "$name.tar.gz" wallhaven-cli README.md COPYING LICENSES
+      - uses: actions/upload-artifact@v4
         with:
-          go-version: stable
-      - uses: goreleaser/goreleaser-action@v6
+          name: ${{ matrix.target }}
+          path: "*.tar.gz"
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
         with:
-          version: "~> v2"
-          args: release --clean
+          merge-multiple: true
+      - run: sha256sum *.tar.gz > checksums.txt
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes *.tar.gz checksums.txt
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Personal access token with contents:write on konsoli/homebrew-tap.
-          HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

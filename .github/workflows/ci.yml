@@ -19,22 +19,15 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: stable
-      - run: gofmt -l . | tee /dev/stderr | (! read)
-      - run: go vet ./...
-      - run: go test ./...
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
+      - run: make CFLAGS="-O2 -g -Werror" all check
 
-  cross-build:
+  sanitizers:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: stable
-      # The wallpaper backends are per-platform, so both have to keep building.
-      - run: GOOS=darwin GOARCH=arm64 go build ./...
-      - run: GOOS=darwin GOARCH=amd64 go build ./...
-      - run: GOOS=linux GOARCH=arm64 go build ./...
-      - run: GOOS=linux GOARCH=amd64 go build ./...
+      - run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
+      - run: >-
+          make CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer"
+          LDFLAGS="-fsanitize=address,undefined" check
