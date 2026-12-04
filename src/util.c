@@ -5,20 +5,15 @@
 
 #include <ctype.h>
 #include <errno.h>
-#include <spawn.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #ifdef __APPLE__
 #include <sys/random.h>
 #endif
-
-extern char **environ;
 
 int errorf(struct err *e, enum err_kind kind, const char *fmt, ...)
 {
@@ -141,13 +136,6 @@ int has_prefix(const char *s, const char *prefix)
 	return strncmp(s, prefix, strlen(prefix)) == 0;
 }
 
-int has_suffix(const char *s, const char *suffix)
-{
-	size_t n = strlen(s), m = strlen(suffix);
-
-	return n >= m && strcmp(s + n - m, suffix) == 0;
-}
-
 static int unreserved(unsigned char c)
 {
 	return isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~';
@@ -187,22 +175,33 @@ void path_segment_escape(struct buf *b, const char *s)
 	}
 }
 
-char *file_uri(const char *abs_path)
+void base64_encode(struct buf *b, const void *p, size_t n)
 {
-	struct buf b = {0};
-	const char *s;
+	static const char abc[] =
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	const unsigned char *s = p;
+	char quad[4];
+	size_t i;
 
-	buf_puts(&b, "file://");
-	for (s = abs_path; *s; s++) {
-		unsigned char c = (unsigned char)*s;
-
-		/* RFC 3986 pchar, plus '/' as the segment separator. */
-		if (unreserved(c) || strchr("$&+,/:;=@", c))
-			buf_append(&b, s, 1);
-		else
-			percent(&b, c);
+	for (i = 0; i + 2 < n; i += 3) {
+		quad[0] = abc[s[i] >> 2];
+		quad[1] = abc[(s[i] & 3) << 4 | s[i + 1] >> 4];
+		quad[2] = abc[(s[i + 1] & 15) << 2 | s[i + 2] >> 6];
+		quad[3] = abc[s[i + 2] & 63];
+		buf_append(b, quad, 4);
 	}
-	return b.data;
+	if (i < n) {
+		quad[0] = abc[s[i] >> 2];
+		if (i + 1 < n) {
+			quad[1] = abc[(s[i] & 3) << 4 | s[i + 1] >> 4];
+			quad[2] = abc[(s[i + 1] & 15) << 2];
+		} else {
+			quad[1] = abc[(s[i] & 3) << 4];
+			quad[2] = '=';
+		}
+		quad[3] = '=';
+		buf_append(b, quad, 4);
+	}
 }
 
 uint32_t rand_below(uint32_t n)
@@ -220,70 +219,6 @@ uint32_t rand_below(uint32_t n)
 		}
 	} while (r >= limit);
 	return r % n;
-}
-
-int look_path(const char *name)
-{
-	const char *path = getenv("PATH");
-	struct stat st;
-	char *copy, *dir, *save;
-	int found = 0;
-
-	if (strchr(name, '/'))
-		return access(name, X_OK) == 0;
-	if (!path || !*path)
-		return 0;
-	copy = xstrdup(path);
-	for (dir = strtok_r(copy, ":", &save); dir && !found;
-	     dir = strtok_r(NULL, ":", &save)) {
-		char *full = xasprintf("%s/%s", *dir ? dir : ".", name);
-
-		found = stat(full, &st) == 0 && S_ISREG(st.st_mode) &&
-			access(full, X_OK) == 0;
-		free(full);
-	}
-	free(copy);
-	return found;
-}
-
-int run_cmd(char *const argv[], struct buf *out)
-{
-	posix_spawn_file_actions_t fa;
-	int fds[2], status, rc;
-	pid_t pid;
-	char chunk[4096];
-	ssize_t n;
-
-	if (pipe(fds) != 0)
-		return -1;
-	posix_spawn_file_actions_init(&fa);
-	posix_spawn_file_actions_addclose(&fa, fds[0]);
-	posix_spawn_file_actions_adddup2(&fa, fds[1], STDOUT_FILENO);
-	posix_spawn_file_actions_adddup2(&fa, fds[1], STDERR_FILENO);
-	posix_spawn_file_actions_addclose(&fa, fds[1]);
-	rc = posix_spawnp(&pid, argv[0], &fa, NULL, argv, environ);
-	posix_spawn_file_actions_destroy(&fa);
-	close(fds[1]);
-	if (rc != 0) {
-		close(fds[0]);
-		if (out)
-			buf_printf(out, "%s", strerror(rc));
-		return -1;
-	}
-	while ((n = read(fds[0], chunk, sizeof chunk)) != 0) {
-		if (n < 0) {
-			if (errno == EINTR)
-				continue;
-			break;
-		}
-		if (out)
-			buf_append(out, chunk, (size_t)n);
-	}
-	close(fds[0]);
-	while (waitpid(pid, &status, 0) < 0)
-		if (errno != EINTR)
-			return -1;
-	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
 char *trim_space(char *s)

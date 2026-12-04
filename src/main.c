@@ -2,8 +2,7 @@
 /* Copyright (c) 2026 github.com/konsoli */
 
 /*
- * wallhaven-cli downloads a wallpaper from wallhaven.cc and, with --try-set,
- * applies it as the desktop wallpaper.
+ * wallhaven-cli downloads wallpapers from wallhaven.cc.
  *
  * wallhaven-cli is not affiliated with wallhaven.cc.
  * All images remain the property of their original owners.
@@ -26,7 +25,7 @@ int main(int argc, char **argv)
 		fputs("wallhaven-cli: could not initialise libcurl\n", stderr);
 		return 1;
 	}
-	rc = cli_run(argc - 1, argv + 1, stdout, stderr, &e);
+	rc = cli_run(argc - 1, argv + 1, stdout, &e);
 	if (fflush(stdout) != 0 && rc == 0) {
 		perror("wallhaven-cli: writing to stdout");
 		rc = -1, e.kind = ERR_FAIL;

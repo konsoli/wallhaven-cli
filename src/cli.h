@@ -10,9 +10,9 @@
 
 /*
  * cli_run is the whole program short of exiting: it parses args (without
- * argv[0]), does the work, and writes to out and errout. A malformed command
- * line fails with ERR_USAGE before any request is made.
+ * argv[0]), does the work, and writes to out. A malformed command line
+ * fails with ERR_USAGE before any request is made.
  */
-int cli_run(int argc, char **argv, FILE *out, FILE *errout, struct err *e);
+int cli_run(int argc, char **argv, FILE *out, struct err *e);
 
 #endif

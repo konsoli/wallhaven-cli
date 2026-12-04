@@ -20,7 +20,7 @@ jobs:
           - os: ubuntu-24.04-arm
             target: linux_arm64
           # One universal binary covers Apple silicon and Intel: the SDK's
-          # libcurl and CoreFoundation carry both slices.
+          # libcurl carries both slices.
           - os: macos-latest
             target: darwin_universal
             arch: -arch arm64 -arch x86_64

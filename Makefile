@@ -5,7 +5,7 @@ PREFIX  ?= /usr/local
 CC      ?= cc
 CFLAGS  ?= -O2 -g
 # Required flags live apart from CFLAGS, so `make CFLAGS=...` cannot drop them.
-WH_CFLAGS = -std=c11 -D_DEFAULT_SOURCE -Isrc -Ithird_party/cjson
+WH_CFLAGS = -std=c11 -D_DEFAULT_SOURCE -Isrc -Ithird_party/cjson -Ithird_party/stb
 WARN      = -Wall -Wextra -Wpedantic -Wno-overlength-strings
 
 # Stamped into --version. With no tag in the repository yet, git describe
@@ -16,21 +16,16 @@ DATE    ?= $(shell git log -1 --format=%cI 2>/dev/null || echo unknown)
 STAMP    = -DWH_VERSION='"$(VERSION)"' -DWH_COMMIT='"$(COMMIT)"' -DWH_DATE='"$(DATE)"'
 
 UNAME_S := $(shell uname -s)
-ifeq ($(UNAME_S),Darwin)
-  # libcurl and CoreFoundation both ship with macOS.
-  PLATFORM_SRC = src/wallpaper_darwin.c
-  LDLIBS      += -lcurl -framework CoreFoundation
-else ifeq ($(UNAME_S),Linux)
-  PLATFORM_SRC = src/wallpaper_linux.c
-  WH_CFLAGS   += $(shell pkg-config --cflags libcurl)
-  LDLIBS      += $(shell pkg-config --libs libcurl)
+ifeq ($(UNAME_S),Linux)
+  WH_CFLAGS += $(shell pkg-config --cflags libcurl)
+  LDLIBS    += $(shell pkg-config --libs libcurl)
 else
-  PLATFORM_SRC = src/wallpaper_unsupported.c
-  LDLIBS      += -lcurl
+  # macOS ships libcurl.
+  LDLIBS    += -lcurl
 endif
 
-LIB_SRC = src/cli.c src/download.c src/http.c src/util.c src/wallhaven.c \
-          src/wallpaper_linuxdesktop.c $(PLATFORM_SRC) third_party/cjson/cJSON.c
+LIB_SRC = src/browse.c src/cli.c src/download.c src/http.c src/image.c src/kitty.c \
+          src/util.c src/wallhaven.c third_party/cjson/cJSON.c
 LIB_OBJ = $(LIB_SRC:.c=.o)
 
 all: wallhaven-cli
@@ -47,6 +42,8 @@ src/cli.o: src/cli.c .stamp
 
 # cJSON is vendored as-is; its warnings are not ours to fix.
 third_party/cjson/cJSON.o: WARN = -w
+# So is stb_image, which src/image.c compiles in.
+src/image.o: WARN = -w
 
 %.o: %.c $(wildcard src/*.h)
 	$(CC) $(WH_CFLAGS) $(WARN) $(CPPFLAGS) $(CFLAGS) -c -o $@ $<

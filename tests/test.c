@@ -2,9 +2,8 @@
 /* Copyright (c) 2026 github.com/konsoli */
 
 /*
- * The test suite. It needs no network, no API key and no desktop session:
- * the HTTP paths run against a throwaway server on 127.0.0.1 and the Linux
- * backends are exercised through a fake environment.
+ * The test suite. It needs no network and no API key: the HTTP paths run
+ * against a throwaway server on 127.0.0.1.
  */
 #include <arpa/inet.h>
 #include <curl/curl.h>
@@ -20,14 +19,12 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "browse.h"
 #include "cli.h"
 #include "download.h"
+#include "image.h"
+#include "kitty.h"
 #include "wallhaven.h"
-#include "wallpaper.h"
-
-#ifdef __APPLE__
-#include "wallpaper_darwin.h"
-#endif
 
 static int failures, checks;
 
@@ -53,12 +50,48 @@ static const char body_ok[] = "not really a jpeg, but the right number of bytes"
 static pid_t server_pid;
 static char server[64];
 
+/* A real 1x1 red PNG, so the thumbnail path decodes something. */
+static const char thumb_png[] =
+	"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52"
+	"\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90\x77\x53"
+	"\xde\x00\x00\x00\x0c\x49\x44\x41\x54\x78\x9c\x63\xf8\xcf\xc0\x00"
+	"\x00\x03\x01\x01\x00\xc9\xfe\x92\xef\x00\x00\x00\x00\x49\x45\x4e"
+	"\x44\xae\x42\x60\x82";
+
+/* browse_listing renders a /search page for q=browse: 24 wallpapers on
+ * page 1 and 3 on page 2, numbered b01 to b27 across both. Page 2 is only
+ * served to a request that carries page 1's seed. */
+static char *browse_listing(const char *path)
+{
+	struct buf b = {0};
+	int first = 1, count = 24, i;
+
+	if (contains(path, "page=2")) {
+		if (!contains(path, "seed=abc123"))
+			return xstrdup("{\"data\":[],\"meta\":{\"total\":0}}");
+		first = 25, count = 3;
+	}
+	buf_puts(&b, "{\"data\":[");
+	for (i = first; i < first + count; i++)
+		buf_printf(&b, "%s{\"id\":\"b%02d\",\"url\":\"https://wallhaven.cc/w/b%02d\","
+			   "\"path\":\"%s/full/wallhaven-b%02d.jpg\",\"resolution\":\"1920x1080\","
+			   "\"category\":\"general\",\"thumbs\":{\"small\":\"%s/thumb/b%02d.png\"}}",
+			   i > first ? "," : "", i, i, server, i, server, i);
+	buf_puts(&b, "],\"meta\":{\"total\":27,\"last_page\":2,\"seed\":\"abc123\"}}");
+	return b.data;
+}
+
 static void respond(int fd, const char *path)
 {
 	const char *status = "200 OK", *body = body_ok;
-	char head[256];
+	char head[256], *owned = NULL;
+	size_t len = 0;
 
-	if (has_prefix(path, "/short/"))
+	if (has_prefix(path, "/thumb/"))
+		body = thumb_png, len = sizeof thumb_png - 1;
+	else if (has_prefix(path, "/api/v1/search") && contains(path, "q=browse"))
+		body = owned = browse_listing(path);
+	else if (has_prefix(path, "/short/"))
 		body = "short";
 	else if (has_prefix(path, "/missing/"))
 		status = "404 Not Found", body = "gone";
@@ -71,11 +104,14 @@ static void respond(int fd, const char *path)
 	else if (has_prefix(path, "/api/v1/search"))
 		status = "401 Unauthorized", body = "{\"error\":\"Unauthorized\"}";
 
+	if (!len)
+		len = strlen(body);
 	snprintf(head, sizeof head,
 		 "HTTP/1.1 %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-		 status, strlen(body));
+		 status, len);
 	(void)!write(fd, head, strlen(head));
-	(void)!write(fd, body, strlen(body));
+	(void)!write(fd, body, len);
+	free(owned);
 }
 
 static void serve(int ls)
@@ -297,7 +333,7 @@ static void test_resolved_tag(void)
 /* --- the command line ---------------------------------------------------- */
 
 struct run {
-	char *out, *err;
+	char *out;
 	int rc;
 	struct err e;
 };
@@ -309,8 +345,8 @@ static struct run run_cli(const char *first, ...)
 	char *argv[32];
 	const char *a;
 	struct run r = {0};
-	size_t outn, errn;
-	FILE *out = open_memstream(&r.out, &outn), *err = open_memstream(&r.err, &errn);
+	size_t outn;
+	FILE *out = open_memstream(&r.out, &outn);
 	va_list ap;
 	int argc = 0;
 
@@ -322,16 +358,14 @@ static struct run run_cli(const char *first, ...)
 		va_end(ap);
 	}
 	argv[argc] = NULL;
-	r.rc = cli_run(argc, argv, out, err, &r.e);
+	r.rc = cli_run(argc, argv, out, &r.e);
 	fclose(out);
-	fclose(err);
 	return r;
 }
 
 static void run_free(struct run *r)
 {
 	free(r->out);
-	free(r->err);
 }
 
 static int is_usage(const struct run *r)
@@ -346,11 +380,12 @@ static void test_help(void)
 		"not affiliated with wallhaven.cc", "WALLHAVEN_API_KEY",
 		"100", "110", "111", "010", "011", "001", "101",
 		"--latest", "--toplist", "--hotlist", "--id", "--tag", "--user", "--search",
-		"--try-set", "--fork", "--dir",
+		"--browse", "--fork", "--dir",
 		/* Every source needs a worked example, not just a mention. */
 		"wallhaven-cli --id g8d9dl", "wallhaven-cli --tag 2321",
 		"wallhaven-cli --user helminuri", "wallhaven-cli --search \"yosemite sunset\"",
 		"--dir \"~/Downloads/walls\"",
+		"wallhaven-cli --toplist --browse",
 	};
 	struct run none = run_cli(NULL), help = run_cli("--help", NULL), h = run_cli("-h", NULL);
 	size_t i;
@@ -423,9 +458,6 @@ static void test_usage_errors(void)
 	}
 
 	/* --fork keeps no file, so the flags that need one cannot come with it. */
-	r = run_cli("--random", "--fork", "--try-set", NULL);
-	CHECK(is_usage(&r) && contains(r.e.msg, "--fork"), "--fork --try-set: %s", r.e.msg);
-	run_free(&r);
 	r = run_cli("--random", "--fork", "--dir", "/tmp/walls", NULL);
 	CHECK(is_usage(&r) && contains(r.e.msg, "--fork"), "--fork --dir: %s", r.e.msg);
 	run_free(&r);
@@ -434,6 +466,22 @@ static void test_usage_errors(void)
 	 * gone rather than quietly accepted. */
 	r = run_cli("--random", "--dl-only", NULL);
 	CHECK(is_usage(&r), "--dl-only was accepted");
+	run_free(&r);
+
+	/* Setting the wallpaper is another tool's job. */
+	r = run_cli("--random", "--try-set", NULL);
+	CHECK(is_usage(&r), "--try-set was accepted");
+	run_free(&r);
+
+	/* --browse is interactive and needs a listing to page through. */
+	r = run_cli("--toplist", "--browse", "--fork", NULL);
+	CHECK(is_usage(&r) && contains(r.e.msg, "--browse"), "--browse --fork: %s", r.e.msg);
+	run_free(&r);
+	r = run_cli("--toplist", "--browse", "--quiet", NULL);
+	CHECK(is_usage(&r) && contains(r.e.msg, "--browse"), "--browse --quiet: %s", r.e.msg);
+	run_free(&r);
+	r = run_cli("--id", "g8d9dl", "--browse", NULL);
+	CHECK(is_usage(&r) && contains(r.e.msg, "--browse"), "--browse --id: %s", r.e.msg);
 	run_free(&r);
 
 	r = run_cli("--random", "sunset", NULL);
@@ -520,8 +568,7 @@ static void test_fetch(void)
 	remove_tree(dir);
 	free(dir);
 
-	/* A truncated response must not leave a partial image behind for the
-	 * wallpaper setter to pick up. */
+	/* A truncated response must not leave a partial image behind. */
 	dir = temp_dir();
 	url = xasprintf("%s/short/wallhaven-x.jpg", server);
 	CHECK(download_fetch(url, "test", dir, 9999, &res, &e) != 0, "a truncated body was accepted");
@@ -609,343 +656,191 @@ static void test_api(void)
 	free(base);
 }
 
-/* --- Linux desktop detection --------------------------------------------- */
+/* --- browsing ------------------------------------------------------------ */
 
-static const char *const *fake_env;
-
-/* fake_getenv reads fake_env, a NULL-terminated list of name, value pairs.
- * Every case is a live graphical session unless it names a display variable
- * of its own, so DISPLAY is filled in by default. */
-static const char *fake_getenv(const char *name)
-{
-	const char *const *p;
-	int has_display = 0;
-
-	for (p = fake_env; *p; p += 2)
-		if (!strcmp(p[0], "DISPLAY") || !strcmp(p[0], "WAYLAND_DISPLAY"))
-			has_display = 1;
-	for (p = fake_env; *p; p += 2)
-		if (!strcmp(p[0], name))
-			return p[1];
-	if (!strcmp(name, "DISPLAY") && !has_display)
-		return ":0";
-	return NULL;
-}
-
-static const char *headless_getenv(const char *name)
-{
-	return !strcmp(name, "XDG_CURRENT_DESKTOP") ? "GNOME" : NULL;
-}
-
-static const char *only_installed;
-static int has_all(const char *n) { (void)n; return 1; }
-static int has_none(const char *n) { (void)n; return 0; }
-static int has_only(const char *n) { return !strcmp(n, only_installed); }
-
-#define WALL "/home/pme/Pictures/wallhaven-g8d9dl.jpg"
-#define WALL_URI "file://" WALL
-
-static int detect_with(const char *const *env, has_fn has, struct backend *b, struct err *e)
-{
-	fake_env = env;
-	return linux_detect(WALL, fake_getenv, has, b, e);
-}
-
-/* argv_is compares one command to a NULL-terminated expected argv. */
-static int argv_is(const struct command *c, const char *const *want)
-{
-	int i;
-
-	for (i = 0; want[i] || c->argv[i]; i++)
-		if (!want[i] || !c->argv[i] || strcmp(want[i], c->argv[i]))
-			return 0;
-	return 1;
-}
-
-static void test_detect_names(void)
+static void test_base64(void)
 {
 	static const struct {
-		const char *env[6];
-		const char *want;
+		const char *in, *want;
 	} cases[] = {
-		{{"XDG_CURRENT_DESKTOP", "ubuntu:GNOME", NULL}, "GNOME (gsettings)"},
-		{{"XDG_CURRENT_DESKTOP", "GNOME", NULL}, "GNOME (gsettings)"},
-		{{"DESKTOP_SESSION", "gnome-xorg", NULL}, "GNOME (gsettings)"},
-		{{"XDG_CURRENT_DESKTOP", "Budgie:GNOME", NULL}, "GNOME (gsettings)"},
-		{{"XDG_CURRENT_DESKTOP", "KDE", NULL}, "KDE Plasma"},
-		{{"XDG_CURRENT_DESKTOP", "KDE", "WAYLAND_DISPLAY", "wayland-0", NULL}, "KDE Plasma"},
-		{{"XDG_CURRENT_DESKTOP", "X-Cinnamon", NULL}, "Cinnamon (gsettings)"},
-		{{"XDG_CURRENT_DESKTOP", "MATE", NULL}, "MATE (gsettings)"},
-		{{"XDG_CURRENT_DESKTOP", "LXQt", NULL}, "LXQt (pcmanfm-qt)"},
-		/* A compositor sets XDG_CURRENT_DESKTOP too, so its own marker
-		 * has to win. */
-		{{"SWAYSOCK", "/run/user/1000/sway-ipc.sock", "XDG_CURRENT_DESKTOP", "sway", NULL}, "Sway (swaymsg)"},
-		{{"HYPRLAND_INSTANCE_SIGNATURE", "abc123", "XDG_CURRENT_DESKTOP", "Hyprland", NULL}, "Hyprland (hyprpaper)"},
-		{{NULL}, "feh"},
+		{"", ""}, {"f", "Zg=="}, {"fo", "Zm8="}, {"foo", "Zm9v"},
+		{"foob", "Zm9vYg=="}, {"fooba", "Zm9vYmE="}, {"foobar", "Zm9vYmFy"},
 	};
 	size_t i;
 
 	for (i = 0; i < sizeof cases / sizeof *cases; i++) {
-		struct backend b;
-		struct err e = {0};
+		struct buf b = {0};
 
-		CHECK(detect_with(cases[i].env, has_all, &b, &e) == 0, "detect %s: %s", cases[i].want, e.msg);
-		CHECK(b.name && !strcmp(b.name, cases[i].want), "backend = %s, want %s", b.name, cases[i].want);
-		backend_free(&b);
+		base64_encode(&b, cases[i].in, strlen(cases[i].in));
+		CHECK(strcmp(b.data ? b.data : "", cases[i].want) == 0, "base64(%s) = %s",
+		      cases[i].in, b.data ? b.data : "");
+		buf_free(&b);
 	}
 }
 
-static void test_detect_argv(void)
+/* count_chunks checks the protocol's chunking rules on the escape codes in
+ * s: payloads of at most 4096 bytes, all but the last a multiple of 4, the
+ * full set of keys on the first chunk only, and m=0 on the last alone. */
+static int count_chunks(const char *s, int *bad)
 {
-	static const char *const gnome_env[] = {"XDG_CURRENT_DESKTOP", "GNOME", NULL};
-	static const char *const gnome[][8] = {
-		{"gsettings", "set", "org.gnome.desktop.background", "picture-uri", WALL_URI, NULL},
-		{"gsettings", "set", "org.gnome.desktop.background", "picture-uri-dark", WALL_URI, NULL},
-		{"gsettings", "set", "org.gnome.desktop.background", "picture-options", "zoom", NULL},
-		{"gsettings", "set", "org.gnome.desktop.screensaver", "picture-uri", WALL_URI, NULL},
-		{"gsettings", "set", "org.gnome.desktop.screensaver", "picture-options", "zoom", NULL},
-	};
-	static const char *const mate_env[] = {"XDG_CURRENT_DESKTOP", "MATE", NULL};
-	static const char *const mate[][8] = {
-		{"gsettings", "set", "org.mate.desktop.background", "picture-filename", WALL, NULL},
-		{"gsettings", "set", "org.mate.desktop.background", "picture-options", "zoom", NULL},
-		{"gsettings", "set", "org.mate.desktop.screensaver", "picture-uri", WALL_URI, NULL},
-	};
-	static const char *const kde_env[] = {"XDG_CURRENT_DESKTOP", "KDE", NULL};
-	static const char *const kde[][16] = {
-		{"plasma-apply-wallpaperimage", WALL, NULL},
-		{"kwriteconfig6", "--file", "kscreenlockerrc", "--group", "Greeter", "--group",
-		 "Wallpaper", "--group", "org.kde.image", "--group", "General", "--key", "Image",
-		 WALL_URI, NULL},
-	};
-	static const char *const sway_env[] = {"SWAYSOCK", "/run/sway", NULL};
-	static const char *const sway[] = {"swaymsg", "output", "*", "bg", WALL, "fill", NULL};
-	static const char *const hypr_env[] = {"HYPRLAND_INSTANCE_SIGNATURE", "sig", NULL};
-	static const char *const hypr[] = {"hyprctl", "hyprpaper", "reload", "," WALL, NULL};
-	struct backend b;
-	struct err e = {0};
-	int i;
+	const char *p = s;
+	int n = 0;
 
-	detect_with(gnome_env, has_all, &b, &e);
-	CHECK(b.ncmds == 5, "gnome: %d commands", b.ncmds);
-	for (i = 0; i < b.ncmds && i < 5; i++)
-		CHECK(argv_is(&b.cmds[i], gnome[i]), "gnome command %d differs", i);
-	backend_free(&b);
+	*bad = 0;
+	while ((p = strstr(p, "\033_G")) != NULL) {
+		const char *semi = strchr(p, ';'), *end = strstr(p, "\033\\");
+		size_t len;
+		int more;
 
-	detect_with(mate_env, has_all, &b, &e);
-	CHECK(b.ncmds == 3, "mate: %d commands", b.ncmds);
-	for (i = 0; i < b.ncmds && i < 3; i++)
-		CHECK(argv_is(&b.cmds[i], mate[i]), "mate command %d differs", i);
-	backend_free(&b);
-
-	detect_with(kde_env, has_all, &b, &e);
-	CHECK(b.ncmds == 2, "kde: %d commands", b.ncmds);
-	for (i = 0; i < b.ncmds && i < 2; i++)
-		CHECK(argv_is(&b.cmds[i], kde[i]), "kde command %d differs", i);
-	backend_free(&b);
-
-	detect_with(sway_env, has_all, &b, &e);
-	CHECK(b.ncmds == 1 && argv_is(&b.cmds[0], sway), "sway command differs");
-	backend_free(&b);
-
-	detect_with(hypr_env, has_all, &b, &e);
-	CHECK(b.ncmds == 1 && argv_is(&b.cmds[0], hypr), "hyprland command differs");
-	backend_free(&b);
-
-	/* Plasma 5 systems only have kwriteconfig5. */
-	only_installed = "kwriteconfig5";
-	detect_with(kde_env, has_only, &b, &e);
-	CHECK(b.ncmds == 2 && !strcmp(b.cmds[1].argv[0], "kwriteconfig5"),
-	      "lock screen command = %s", b.ncmds == 2 ? b.cmds[1].argv[0] : "?");
-	backend_free(&b);
-}
-
-static void test_detect_fallbacks(void)
-{
-	static const char *const none[] = {NULL};
-	static const char *const setters[] = {"feh", "xwallpaper", "nitrogen"};
-	struct backend b;
-	struct err e = {0};
-	size_t i;
-
-	for (i = 0; i < 3; i++) {
-		only_installed = setters[i];
-		CHECK(detect_with(none, has_only, &b, &e) == 0, "only %s: %s", setters[i], e.msg);
-		CHECK(b.name && !strcmp(b.name, setters[i]), "backend = %s, want %s", b.name, setters[i]);
-		backend_free(&b);
+		if (!semi || !end || semi > end) {
+			(*bad)++;
+			break;
+		}
+		len = (size_t)(end - semi - 1);
+		more = semi - p >= 3 && strncmp(semi - 3, "m=1", 3) == 0;
+		if (len > KITTY_CHUNK || (more && len % 4) ||
+		    (n == 0) != (strncmp(p, "\033_Ga=T,", 7) == 0))
+			(*bad)++;
+		n++;
+		p = end + 2;
+		if (!more && strstr(p, "\033_G"))
+			(*bad)++;
 	}
-
-	CHECK(detect_with(none, has_none, &b, &e) != 0 && e.kind == ERR_UNSUPPORTED,
-	      "nothing installed: kind %d", e.kind);
-	for (i = 0; i < 3; i++)
-		CHECK(contains(e.msg, setters[i]), "error does not name %s: %s", setters[i], e.msg);
-
-	/* An ssh or cron environment can still carry XDG_CURRENT_DESKTOP from
-	 * a login shell, so the display check has to come before detection. */
-	e = (struct err){0};
-	CHECK(linux_detect(WALL, headless_getenv, has_all, &b, &e) != 0 &&
-	      e.kind == ERR_UNSUPPORTED && contains(e.msg, "DISPLAY"),
-	      "headless: %s", e.msg);
+	return n;
 }
 
-/* A path with spaces must survive: nothing goes through a shell, and file
- * URIs are percent-encoded. */
-static void test_spaces_in_path(void)
+static void test_kitty_put(void)
 {
-	static const char *const gnome_env[] = {"XDG_CURRENT_DESKTOP", "GNOME", NULL};
-	static const char *const sway_env[] = {"SWAYSOCK", "/run/sway", NULL};
-	const char *p = "/home/pme/My Walls/wallhaven-g8d9dl.jpg";
-	struct backend b;
+	/* 50x50 RGB is 7500 bytes, 10000 in base64: three chunks. */
+	unsigned char *rgb = calloc(50 * 50, 3), *px;
+	struct buf b = {0};
+	struct err e = {0};
+	int bad, w, h;
+
+	kitty_put_rgb(&b, rgb, 50, 50, 20, 6);
+	CHECK(has_prefix(b.data, "\033_Ga=T,f=24,s=50,v=50,c=20,r=6,C=1,q=2,m=1;"),
+	      "first chunk keys: %.60s", b.data);
+	CHECK(count_chunks(b.data, &bad) == 3 && bad == 0, "chunks: %d, %d bad",
+	      count_chunks(b.data, &bad), bad);
+	buf_free(&b);
+
+	kitty_put_rgb(&b, rgb, 1, 1, 4, 2);
+	CHECK(strcmp(b.data, "\033_Ga=T,f=24,s=1,v=1,c=4,r=2,C=1,q=2,m=0;AAAA\033\\") == 0,
+	      "single chunk: %s", b.data);
+	buf_free(&b);
+	free(rgb);
+
+	CHECK(image_decode_rgb(thumb_png, sizeof thumb_png - 1, &px, &w, &h, &e) == 0 &&
+	      w == 1 && h == 1 && px[0] == 0xff && px[1] == 0 && px[2] == 0,
+	      "decode png: %s", e.msg);
+	free(px);
+	CHECK(image_decode_rgb("not an image", 12, &px, &w, &h, &e) != 0 && !px,
+	      "decoding garbage succeeded");
+}
+
+static void test_thumbs_parsed(void)
+{
+	struct search_result r;
 	struct err e = {0};
 
-	fake_env = gnome_env;
-	linux_detect(p, fake_getenv, has_all, &b, &e);
-	CHECK(b.ncmds > 0 && !strcmp(b.cmds[0].argv[4], "file:///home/pme/My%20Walls/wallhaven-g8d9dl.jpg"),
-	      "file URI = %s", b.ncmds ? b.cmds[0].argv[4] : "?");
-	backend_free(&b);
-
-	fake_env = sway_env;
-	linux_detect(p, fake_getenv, has_all, &b, &e);
-	CHECK(b.ncmds > 0 && !strcmp(b.cmds[0].argv[4], p), "swaymsg path = %s",
-	      b.ncmds ? b.cmds[0].argv[4] : "?");
-	backend_free(&b);
+	CHECK(parse_search("{\"data\":[{\"id\":\"x\",\"thumbs\":{\"small\":"
+			   "\"https://th.wallhaven.cc/small/x.jpg\"}}]}", &r, &e) == 0,
+	      "parse: %s", e.msg);
+	CHECK(r.n == 1 && r.data[0].thumb &&
+	      strcmp(r.data[0].thumb, "https://th.wallhaven.cc/small/x.jpg") == 0,
+	      "thumb = %s", r.n ? r.data[0].thumb : "(none)");
+	search_result_free(&r);
 }
 
-/* --- macOS store ---------------------------------------------------------- */
+struct browsed {
+	int rc;
+	char *out;
+	struct wallpaper w;
+	struct err e;
+};
 
-#ifdef __APPLE__
-static CFStringRef cfs(const char *s)
+static struct browsed browse_with(const struct browse_term *t, const char *input)
 {
-	return CFStringCreateWithCString(NULL, s, kCFStringEncodingUTF8);
-}
+	const struct source s = {"search", "browse"};
+	struct wh_client c = {NULL, "test"};
+	struct browsed b = {0};
+	size_t outn;
+	char *note = NULL;
+	FILE *in = fmemopen((void *)input, strlen(input), "r");
+	FILE *out = open_memstream(&b.out, &outn);
 
-static CFTypeRef at(CFTypeRef d, const char *key)
-{
-	CFStringRef k;
-	CFTypeRef v;
-
-	if (!d || CFGetTypeID(d) != CFDictionaryGetTypeID())
-		return NULL;
-	k = cfs(key);
-	v = CFDictionaryGetValue(d, k);
-	CFRelease(k);
-	return v;
-}
-
-static void put(CFMutableDictionaryRef d, const char *key, CFTypeRef v)
-{
-	CFStringRef k = cfs(key);
-
-	CFDictionarySetValue(d, k, v);
-	CFRelease(k);
-	CFRelease(v);
-}
-
-static CFMutableDictionaryRef dict(void)
-{
-	return CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
-					 &kCFTypeDictionaryValueCallBacks);
-}
-
-static int string_is(CFTypeRef v, const char *want)
-{
-	char got[1024];
-
-	return v && CFGetTypeID(v) == CFStringGetTypeID() &&
-	       CFStringGetCString(v, got, sizeof got, kCFStringEncodingUTF8) && !strcmp(got, want);
-}
-
-static CFTypeRef config_url(CFDataRef config)
-{
-	CFPropertyListRef cfg = CFPropertyListCreateWithData(NULL, config, 0, NULL, NULL);
-	CFTypeRef url = at(at(cfg, "url"), "relative");
-
-	if (url)
-		CFRetain(url);
-	if (cfg)
-		CFRelease(cfg);
-	return url;
-}
-
-/* A store whose desktop entry macOS has removed must be rebuilt, not
- * skipped. After the AppleScript fallback runs, macOS rewrites
- * AllSpacesAndDisplays with no Desktop key at all and a Type of "idle". */
-static void test_apply_image_rebuilds_missing_desktop(void)
-{
-	static const char *const keys[] = {"AllSpacesAndDisplays", "SystemDefault"};
-	CFMutableDictionaryRef root = dict(), all = dict(), idle = dict(), sys = dict(),
-			       desktop = dict(), content = dict(), old = dict();
-	CFDataRef options = CFDataCreate(NULL, (const UInt8 *)"encoded-option-values", 21), config;
-	CFTypeRef choices = NULL;
-	struct err e = {0};
-	size_t i;
-
-	put(idle, "Content", dict());
-	put(all, "Type", cfs("idle"));
-	put(all, "Idle", idle);
-	put(old, "Provider", cfs("old"));
-	{
-		const void *one[] = {old};
-
-		put(content, "Choices", CFArrayCreate(NULL, one, 1, &kCFTypeArrayCallBacks));
+	/* fmemopen of an empty buffer is not portable; /dev/null reads EOF. */
+	if (!*input) {
+		fclose(in);
+		in = fopen("/dev/null", "r");
 	}
-	CFRelease(old);
-	CFRetain(options);
-	put(content, "EncodedOptionValues", options);
-	put(desktop, "Content", content);
-	put(sys, "Type", cfs("individual"));
-	put(sys, "Desktop", desktop);
-	put(root, "AllSpacesAndDisplays", all);
-	put(root, "SystemDefault", sys);
-
-	config = image_configuration("/Users/pme/Pictures/wallhaven-g8d9dl.jpg");
-	CHECK(existing_option_values(root) && CFEqual(existing_option_values(root), options),
-	      "existing_option_values did not find the SystemDefault options");
-	for (i = 0; i < 2; i++)
-		apply_image(root, keys[i], config, options);
-
-	for (i = 0; i < 2; i++) {
-		CFTypeRef section = at(root, keys[i]), d = at(section, "Desktop"), c = at(d, "Content");
-		CFTypeRef ev = at(c, "EncodedOptionValues"), choice, url;
-
-		CHECK(string_is(at(section, "Type"), "individual"), "%s Type is not individual", keys[i]);
-		CHECK(d != NULL, "%s has no Desktop entry", keys[i]);
-		CHECK(ev && CFEqual(ev, options), "%s lost the user's placement options", keys[i]);
-		choices = at(c, "Choices");
-		CHECK(choices && CFArrayGetCount(choices) == 1, "%s does not have one choice", keys[i]);
-		if (!choices || CFArrayGetCount(choices) != 1)
-			continue;
-		choice = CFArrayGetValueAtIndex(choices, 0);
-		CHECK(string_is(at(choice, "Provider"), IMAGE_PROVIDER), "%s Provider is wrong", keys[i]);
-		url = config_url(at(choice, "Configuration"));
-		CHECK(string_is(url, "file:///Users/pme/Pictures/wallhaven-g8d9dl.jpg"), "%s image URL is wrong", keys[i]);
-		if (url)
-			CFRelease(url);
-	}
-	/* The Idle entry, which is the screen saver, must survive untouched. */
-	CHECK(at(at(root, "AllSpacesAndDisplays"), "Idle") != NULL, "the screen saver entry was dropped");
-	CHECK(check_round_trip(root, &e) == 0, "round trip: %s", e.msg);
-
-	CFRelease(config);
-	CFRelease(options);
-	CFRelease(root);
+	b.rc = browse(&c, &s, "100", t, in, out, &b.w, &note, &b.e);
+	fclose(in);
+	fclose(out);
+	free(note);
+	return b;
 }
 
-/* Paths with spaces have to be percent-encoded in the file URL. */
-static void test_image_configuration_encodes_path(void)
+static void browsed_free(struct browsed *b)
 {
-	CFDataRef config = image_configuration("/Users/pme/My Walls/wallhaven-g8d9dl.jpg");
-	CFPropertyListRef cfg = CFPropertyListCreateWithData(NULL, config, 0, NULL, NULL);
-	CFTypeRef url = config_url(config);
-
-	CHECK(string_is(at(cfg, "type"), "imageFile"), "type is not imageFile");
-	CHECK(string_is(url, "file:///Users/pme/My%20Walls/wallhaven-g8d9dl.jpg"), "url is not encoded");
-	if (url)
-		CFRelease(url);
-	CFRelease(cfg);
-	CFRelease(config);
+	free(b->out);
+	wallpaper_free(&b->w);
 }
-#endif
+
+static int picked(const struct browsed *b, const char *id)
+{
+	return b->rc == 0 && b->w.id && strcmp(b->w.id, id) == 0;
+}
+
+static void test_browse(void)
+{
+	const struct browse_term text = {0, 0, 80, 24, 0, 0};
+	const struct browse_term kitty = {1, 0, 120, 40, 0, 0};
+	const char *saved = wh_base_url;
+	char *base = xasprintf("%s/api/v1", server);
+	struct browsed b;
+
+	wh_base_url = base;
+
+	b = browse_with(&text, "3\n");
+	CHECK(picked(&b, "b03"), "pick 3: rc %d id %s %s", b.rc, b.w.id, b.e.msg);
+	CHECK(contains(b.out, "1  b01") && contains(b.out, "9  b09") && !contains(b.out, "b10"),
+	      "first page:\n%s", b.out);
+	browsed_free(&b);
+
+	b = browse_with(&text, "n\n2\n");
+	CHECK(picked(&b, "b11"), "next then 2: rc %d id %s", b.rc, b.w.id);
+	browsed_free(&b);
+
+	/* The third page straddles wallhaven's pages: b19..b24 from page 1,
+	 * b25..b27 from page 2, fetched with page 1's seed. */
+	b = browse_with(&text, "n\nn\nn\n9\n");
+	CHECK(picked(&b, "b27"), "across pages: rc %d id %s %s", b.rc, b.w.id, b.e.msg);
+	CHECK(contains(b.out, "last of them"), "end of listing not reported:\n%s", b.out);
+	browsed_free(&b);
+
+	b = browse_with(&text, "x\n10\n1\n");
+	CHECK(picked(&b, "b01"), "after bad input: rc %d id %s", b.rc, b.w.id);
+	CHECK(contains(b.out, "from 1 to 9"), "bad input not explained:\n%s", b.out);
+	browsed_free(&b);
+
+	b = browse_with(&text, "q\n");
+	CHECK(b.rc == 1 && !b.w.id, "q: rc %d", b.rc);
+	browsed_free(&b);
+
+	b = browse_with(&text, "");
+	CHECK(b.rc == 1 && !b.w.id, "EOF: rc %d", b.rc);
+	browsed_free(&b);
+
+	b = browse_with(&kitty, "5\n");
+	CHECK(picked(&b, "b05"), "kitty pick: rc %d id %s", b.rc, b.w.id);
+	CHECK(contains(b.out, "\033_Ga=T,f=24,s=1,v=1,"), "no image drawn:\n%.200s", b.out);
+	CHECK(contains(b.out, "5  1920x1080  general"), "no label:\n%.200s", b.out);
+	browsed_free(&b);
+
+	wh_base_url = saved;
+	free(base);
+}
 
 int main(void)
 {
@@ -963,14 +858,10 @@ int main(void)
 	test_fetch();
 	test_stream();
 	test_api();
-	test_detect_names();
-	test_detect_argv();
-	test_detect_fallbacks();
-	test_spaces_in_path();
-#ifdef __APPLE__
-	test_apply_image_rebuilds_missing_desktop();
-	test_image_configuration_encodes_path();
-#endif
+	test_base64();
+	test_kitty_put();
+	test_thumbs_parsed();
+	test_browse();
 
 	stop_server();
 	curl_global_cleanup();

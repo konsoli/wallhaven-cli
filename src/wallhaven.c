@@ -187,6 +187,7 @@ void wallpaper_free(struct wallpaper *w)
 	free(w->source);
 	free(w->category);
 	free(w->resolution);
+	free(w->thumb);
 	memset(w, 0, sizeof *w);
 }
 
@@ -219,6 +220,7 @@ static double get_number(const cJSON *obj, const char *key)
 static void decode_wallpaper(const cJSON *o, struct wallpaper *w)
 {
 	const cJSON *up = cJSON_GetObjectItemCaseSensitive(o, "uploader");
+	const cJSON *th = cJSON_GetObjectItemCaseSensitive(o, "thumbs");
 
 	w->id = dup_string(o, "id");
 	w->url = dup_string(o, "url");
@@ -227,6 +229,7 @@ static void decode_wallpaper(const cJSON *o, struct wallpaper *w)
 	w->source = dup_string(o, "source");
 	w->category = dup_string(o, "category");
 	w->resolution = dup_string(o, "resolution");
+	w->thumb = cJSON_IsObject(th) ? dup_string(th, "small") : NULL;
 	w->file_size = (long long)get_number(o, "file_size");
 }
 
@@ -467,4 +470,89 @@ done:
 	search_result_free(&first);
 	buf_free(&q);
 	return 0;
+}
+
+int wh_pager_open(struct wh_pager *p, const struct wh_client *c,
+		  const struct source *s, const char *purity, struct err *e)
+{
+	struct buf q = {0};
+
+	memset(p, 0, sizeof *p);
+	p->c = c;
+	if (!source_is_listing(s))
+		return errorf(e, ERR_USAGE, "--%s is a single wallpaper, not a listing to browse",
+			      s->flag);
+	if (source_params(s, purity, &q, e) != 0) {
+		buf_free(&q);
+		return -1;
+	}
+	p->query = q.data;
+	if (wh_search(c, p->query, &p->cur, e) != 0) {
+		wh_pager_free(p);
+		return -1;
+	}
+	if (p->cur.total == 0 || p->cur.n == 0) {
+		wh_pager_free(p);
+		return no_results(s, purity, e);
+	}
+	p->page = 1;
+	p->last_page = p->cur.last_page;
+	if (p->cur.seed && *p->cur.seed)
+		p->seed = xstrdup(p->cur.seed);
+	if (p->cur.tag)
+		p->tag = xstrdup(p->cur.tag);
+	return 0;
+}
+
+/* pager_turn replaces the page in hand with the next one. Returns 0 with
+ * nothing in hand at the end of the listing. */
+static int pager_turn(struct wh_pager *p, struct err *e)
+{
+	struct buf q = {0};
+	int rc;
+
+	search_result_free(&p->cur);
+	p->pos = 0;
+	if (p->page >= p->last_page)
+		return 0;
+	buf_puts(&q, p->query);
+	if (p->seed) {
+		buf_puts(&q, "&seed=");
+		query_escape(&q, p->seed);
+	}
+	buf_printf(&q, "&page=%ld", p->page + 1);
+	rc = wh_search(p->c, q.data, &p->cur, e);
+	buf_free(&q);
+	if (rc != 0)
+		return -1;
+	p->page++;
+	return 0;
+}
+
+int wh_pager_next(struct wh_pager *p, struct wallpaper *out, int max, int *n,
+		  struct err *e)
+{
+	*n = 0;
+	while (*n < max) {
+		if (p->pos >= p->cur.n) {
+			if (pager_turn(p, e) != 0) {
+				while (*n > 0)
+					wallpaper_free(&out[--*n]);
+				return -1;
+			}
+			if (p->cur.n == 0)
+				break;
+		}
+		take(&p->cur, p->pos++, &out[(*n)++]);
+	}
+	return 0;
+}
+
+void wh_pager_free(struct wh_pager *p)
+{
+	search_result_free(&p->cur);
+	free(p->query);
+	free(p->seed);
+	free(p->tag);
+	memset(p, 0, sizeof *p);
 }

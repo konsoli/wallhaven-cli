@@ -66,6 +66,7 @@ struct wallpaper {
 	char *source;
 	char *category;
 	char *resolution;
+	char *thumb; /* thumbs.small, a 300x200 JPEG preview */
 	long long file_size;
 };
 
@@ -121,5 +122,37 @@ int wh_search(const struct wh_client *c, const char *query,
  */
 int wh_pick(const struct wh_client *c, const struct source *s, const char *purity,
 	    struct wallpaper *w, char **note, struct err *e);
+
+/*
+ * A wh_pager walks a listing source in the order wallhaven lists it, a few
+ * wallpapers at a time, for --browse. It fetches the next page only when the
+ * one in hand runs out, and carries a random listing's seed forward so the
+ * pages do not repeat each other.
+ */
+struct wh_pager {
+	const struct wh_client *c;
+	char *query;
+	char *seed;
+	char *tag;       /* the tag name an exact tag search resolved to */
+	long page;       /* the page in hand */
+	long last_page;
+	struct search_result cur;
+	int pos;         /* the next unread item of cur */
+};
+
+/* wh_pager_open fetches page 1. An empty listing is an error that names
+ * the flag the user typed. */
+int wh_pager_open(struct wh_pager *p, const struct wh_client *c,
+		  const struct source *s, const char *purity, struct err *e);
+
+/*
+ * wh_pager_next moves up to max wallpapers into out and stores how many in
+ * *n, which is 0 once the listing is exhausted. The caller frees each with
+ * wallpaper_free.
+ */
+int wh_pager_next(struct wh_pager *p, struct wallpaper *out, int max, int *n,
+		  struct err *e);
+
+void wh_pager_free(struct wh_pager *p);
 
 #endif

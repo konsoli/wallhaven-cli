@@ -5,10 +5,11 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
+#include "browse.h"
 #include "download.h"
 #include "wallhaven.h"
-#include "wallpaper.h"
 
 /* Stamped by the Makefile from git; see the Build section of the README. */
 #ifndef WH_VERSION
@@ -22,7 +23,7 @@
 #endif
 
 static const char usage[] =
-	"wallhaven-cli \xe2\x80\x94 download a wallpaper from wallhaven.cc, optionally set it as your desktop wallpaper\n"
+	"wallhaven-cli \xe2\x80\x94 download wallpapers from wallhaven.cc\n"
 	"\n"
 	"USAGE\n"
 	"  wallhaven-cli <source> [filters] [output]\n"
@@ -57,7 +58,9 @@ static const char usage[] =
 	"  --fork                write the image to stdout, keep no file\n"
 	"\n"
 	"OTHER\n"
-	"  --try-set             also set the wallpaper, when this session supports it\n"
+	"  --browse              show the source's wallpapers nine at a time and\n"
+	"                        pick one by number; previews in terminals with\n"
+	"                        the kitty graphics protocol\n"
 	"  --api-key <KEY>       overrides WALLHAVEN_API_KEY\n"
 	"  --quiet               only print the saved file path\n"
 	"  --version\n"
@@ -73,7 +76,8 @@ static const char usage[] =
 	"  wallhaven-cli --user helminuri               uploads by helminuri\n"
 	"  wallhaven-cli --search \"yosemite sunset\"\n"
 	"  wallhaven-cli --search \"anime woman\" --purity 111\n"
-	"  wallhaven-cli --random --try-set\n"
+	"  wallhaven-cli --toplist --browse             pick from the toplist, nine at a time\n"
+	"  wallhaven-cli --search \"yosemite\" --browse   pick from search results\n"
 	"  wallhaven-cli --random --fork | magick - -resize 50% small.jpg\n"
 	"  wallhaven-cli --random --dir \"~/Downloads/walls\"\n"
 	"  wallhaven-cli --toplist --purity 110 --dir ~/Pictures/walls\n"
@@ -85,7 +89,7 @@ struct opts {
 	int random, latest, toplist, hotlist;
 	const char *id, *tag, *user, *search;
 	const char *purity, *dir, *api_key;
-	int fork, try_set, quiet, version, help;
+	int browse, fork, quiet, version, help;
 };
 
 struct flag {
@@ -108,7 +112,7 @@ static int parse_flags(int argc, char **argv, struct opts *o, struct err *e)
 		{"id", NULL, &o->id},           {"tag", NULL, &o->tag},
 		{"user", NULL, &o->user},       {"search", NULL, &o->search},
 		{"purity", NULL, &o->purity},   {"dir", NULL, &o->dir},
-		{"fork", &o->fork, NULL},       {"try-set", &o->try_set, NULL},
+		{"fork", &o->fork, NULL},       {"browse", &o->browse, NULL},
 		{"api-key", NULL, &o->api_key}, {"quiet", &o->quiet, NULL},
 		{"version", &o->version, NULL}, {"h", &o->help, NULL},
 		{"help", &o->help, NULL},
@@ -227,15 +231,66 @@ static void print_wallpaper(FILE *out, const struct wallpaper *w,
 		row(out, "Tag", note);
 }
 
-int cli_run(int argc, char **argv, FILE *out, FILE *errout, struct err *e)
+/*
+ * deliver does everything after the pick: download w and report it. --fork
+ * streams the image to out instead.
+ */
+static int deliver(const struct opts *o, const struct wh_client *client,
+		   struct wallpaper *w, const char *note, FILE *out, struct err *e)
+{
+	struct fetch_result fetched = {0};
+	char *ua;
+	int rc = -1;
+
+	if (!w->path || !*w->path)
+		return errorf(e, ERR_FAIL, "wallhaven returned a wallpaper with no download URL");
+
+	/* Search results carry no uploader, so fill it in from /w/<id>. A
+	 * failure here is cosmetic; the download is still worth doing. --fork
+	 * reports nothing, so it can skip the request entirely. */
+	if (!o->fork && (!w->uploader || !*w->uploader) && w->id) {
+		struct wallpaper full;
+		struct err ignored = {0};
+
+		if (wh_by_id(client, w->id, &full, &ignored) == 0 && full.path) {
+			wallpaper_free(w);
+			*w = full;
+		} else {
+			wallpaper_free(&full);
+		}
+	}
+
+	ua = wh_user_agent(client);
+
+	/* A pipeline wants the image and nothing else, so --fork prints no
+	 * report: stdout is the file, and only errors reach stderr. */
+	if (o->fork) {
+		rc = download_stream(w->path, ua, out, w->file_size, e);
+		goto out;
+	}
+
+	if (download_fetch(w->path, ua, o->dir, w->file_size, &fetched, e) != 0)
+		goto out;
+	if (o->quiet)
+		fprintf(out, "%s\n", fetched.path);
+	else
+		print_wallpaper(out, w, &fetched, note);
+
+	rc = 0;
+
+out:
+	free(fetched.path);
+	free(ua);
+	return rc;
+}
+
+int cli_run(int argc, char **argv, FILE *out, struct err *e)
 {
 	struct opts o = {.purity = PURITY_DEFAULT};
-	struct fetch_result fetched = {0};
 	struct wallpaper w = {0};
-	struct wp_result set;
 	struct wh_client client;
 	struct source source;
-	char *note = NULL, *ua = NULL;
+	char *note = NULL;
 	const char *key;
 	int needs_key, rc = -1;
 
@@ -260,10 +315,18 @@ int cli_run(int argc, char **argv, FILE *out, FILE *errout, struct err *e)
 	/* Checked before the first request, so a command line that cannot mean
 	 * anything never costs an API call. --fork --quiet is left alone: both
 	 * ask for silence, so together they are a no-op rather than a mistake. */
-	if (o.fork && o.try_set)
-		return errorf(e, ERR_USAGE, "--fork keeps no file, so there is nothing for --try-set to apply");
 	if (o.fork && o.dir && *o.dir)
 		return errorf(e, ERR_USAGE, "--fork writes the image to stdout; --dir has nothing to save");
+	if (o.browse) {
+		if (o.fork)
+			return errorf(e, ERR_USAGE, "--browse draws on the terminal; it cannot share stdout with --fork");
+		if (o.quiet)
+			return errorf(e, ERR_USAGE, "--browse is interactive; it cannot be --quiet");
+		if (!source_is_listing(&source))
+			return errorf(e, ERR_USAGE, "--id names one wallpaper; --browse needs a listing source");
+		if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO))
+			return errorf(e, ERR_USAGE, "--browse needs a terminal on stdin and stdout");
+	}
 
 	key = o.api_key && *o.api_key ? o.api_key : getenv("WALLHAVEN_API_KEY");
 	if (purity_validate(o.purity, &needs_key, e) != 0)
@@ -281,80 +344,23 @@ int cli_run(int argc, char **argv, FILE *out, FILE *errout, struct err *e)
 
 	client.api_key = key;
 	client.version = WH_VERSION;
-	if (wh_pick(&client, &source, o.purity, &w, &note, e) != 0)
-		goto out;
-	if (!w.path || !*w.path) {
-		errorf(e, ERR_FAIL, "wallhaven returned a wallpaper with no download URL");
-		goto out;
-	}
+	if (o.browse) {
+		struct browse_term term;
 
-	/* Search results carry no uploader, so fill it in from /w/<id>. A
-	 * failure here is cosmetic; the download is still worth doing. --fork
-	 * reports nothing, so it can skip the request entirely. */
-	if (!o.fork && (!w.uploader || !*w.uploader) && w.id) {
-		struct wallpaper full;
-		struct err ignored = {0};
-
-		if (wh_by_id(&client, w.id, &full, &ignored) == 0 && full.path) {
-			wallpaper_free(&w);
-			w = full;
-		} else {
-			wallpaper_free(&full);
+		browse_term_detect(&term);
+		rc = browse(&client, &source, o.purity, &term, stdin, out, &w, &note, e);
+		if (rc != 0) {
+			/* Quitting without a pick is not a failure. */
+			rc = rc > 0 ? 0 : -1;
+			goto out;
 		}
-	}
-
-	ua = wh_user_agent(&client);
-
-	/* A pipeline wants the image and nothing else, so --fork prints no
-	 * report: stdout is the file, and only errors reach stderr. */
-	if (o.fork) {
-		rc = download_stream(w.path, ua, out, w.file_size, e);
+	} else if (wh_pick(&client, &source, o.purity, &w, &note, e) != 0) {
 		goto out;
 	}
-
-	if (download_fetch(w.path, ua, o.dir, w.file_size, &fetched, e) != 0)
-		goto out;
-	if (o.quiet)
-		fprintf(out, "%s\n", fetched.path);
-	else
-		print_wallpaper(out, &w, &fetched, note);
-
-	if (!o.try_set) {
-		rc = 0;
-		goto out;
-	}
-
-	if (wallpaper_set(fetched.path, &set, e) != 0) {
-		if (e->kind == ERR_UNSUPPORTED) {
-			/* The download is the job; applying it is best effort. A
-			 * session with no wallpaper mechanism is not a failed run,
-			 * so say what happened on stderr and leave the exit status
-			 * alone. */
-			fprintf(errout, "wallpaper not set: %s\n", e->msg);
-			*e = (struct err){0};
-			rc = 0;
-		} else {
-			char cause[sizeof e->msg];
-
-			memcpy(cause, e->msg, sizeof cause);
-			errorf(e, ERR_FAIL, "the wallpaper was saved to %s but could not be applied: %s",
-			       fetched.path, cause);
-		}
-		goto out;
-	}
-	if (!o.quiet) {
-		int i;
-
-		fprintf(out, "\n%s\n", set.backend);
-		for (i = 0; i < set.nnotes; i++)
-			fprintf(out, "  %s\n", set.notes[i]);
-	}
-	rc = 0;
+	rc = deliver(&o, &client, &w, note, out, e);
 
 out:
-	free(fetched.path);
 	free(note);
-	free(ua);
 	wallpaper_free(&w);
 	return rc;
 }
