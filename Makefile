@@ -23,6 +23,7 @@ else
   # macOS ships libcurl.
   LDLIBS    += -lcurl
 endif
+  LDLIBS    += -lm
 
 LIB_SRC = src/browse.c src/cli.c src/download.c src/http.c src/image.c src/kitty.c \
           src/util.c src/wallhaven.c third_party/cjson/cJSON.c
